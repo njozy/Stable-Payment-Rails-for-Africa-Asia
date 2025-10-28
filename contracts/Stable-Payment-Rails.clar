@@ -8,6 +8,9 @@
 (define-constant ERR-INVALID-RECIPIENT (err u105))
 (define-constant ERR-RATE-UPDATE-TOO-FREQUENT (err u106))
 (define-constant ERR-INVALID-COLLATERAL (err u107))
+(define-constant ERR-SUBSCRIPTION-NOT-FOUND (err u108))
+(define-constant ERR-SUBSCRIPTION-INACTIVE (err u109))
+(define-constant ERR-PAYMENT-TOO-EARLY (err u110))
 
 (define-constant CONTRACT-OWNER tx-sender)
 (define-constant MIN-COLLATERAL-RATIO u150)
@@ -18,6 +21,7 @@
 (define-data-var total-collateral uint u0)
 (define-data-var total-supply uint u0)
 (define-data-var payment-counter uint u0)
+(define-data-var subscription-counter uint u0)
 
 (define-map user-balances principal uint)
 (define-map merchant-registry principal bool)
@@ -35,6 +39,16 @@
     country: (string-ascii 20),
     active: bool,
     fee-rate: uint
+})
+
+(define-map subscriptions uint {
+    subscriber: principal,
+    merchant: principal,
+    amount: uint,
+    interval-blocks: uint,
+    last-payment-block: uint,
+    active: bool,
+    description: (string-ascii 50)
 })
 
 (define-read-only (get-balance (user principal))
@@ -79,6 +93,19 @@
 
 (define-read-only (get-rail-info (rail principal))
     (map-get? cross-border-rails rail)
+)
+
+(define-read-only (get-subscription (subscription-id uint))
+    (map-get? subscriptions subscription-id)
+)
+
+(define-read-only (can-charge-subscription (subscription-id uint))
+    (match (map-get? subscriptions subscription-id)
+        sub-info (let ((blocks-since-last (- stacks-block-height (get last-payment-block sub-info))))
+                    (and (get active sub-info) (>= blocks-since-last (get interval-blocks sub-info)))
+                 )
+        false
+    )
 )
 
 (define-public (register-merchant)
@@ -236,4 +263,46 @@
 
 (define-private (validate-collateral-ratio)
     (>= (get-collateral-ratio) MIN-COLLATERAL-RATIO)
+)
+
+(define-public (create-subscription (merchant principal) (amount uint) (interval-blocks uint) (description (string-ascii 50)))
+    (let ((subscription-id (+ (var-get subscription-counter) u1))
+          (subscriber-balance (get-balance tx-sender)))
+        (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+        (asserts! (> interval-blocks u0) ERR-INVALID-AMOUNT)
+        (asserts! (not (is-eq merchant tx-sender)) ERR-INVALID-RECIPIENT)
+        (asserts! (>= subscriber-balance amount) ERR-INSUFFICIENT-FUNDS)
+        (map-set subscriptions subscription-id {
+            subscriber: tx-sender,
+            merchant: merchant,
+            amount: amount,
+            interval-blocks: interval-blocks,
+            last-payment-block: stacks-block-height,
+            active: true,
+            description: description
+        })
+        (var-set subscription-counter subscription-id)
+        (ok subscription-id)
+    )
+)
+
+(define-public (cancel-subscription (subscription-id uint))
+    (let ((sub-info (unwrap! (map-get? subscriptions subscription-id) ERR-SUBSCRIPTION-NOT-FOUND)))
+        (asserts! (is-eq tx-sender (get subscriber sub-info)) ERR-UNAUTHORIZED)
+        (map-set subscriptions subscription-id (merge sub-info { active: false }))
+        (ok true)
+    )
+)
+
+(define-public (charge-subscription (subscription-id uint))
+    (let ((sub-info (unwrap! (map-get? subscriptions subscription-id) ERR-SUBSCRIPTION-NOT-FOUND))
+          (blocks-since-last (- stacks-block-height (get last-payment-block sub-info)))
+          (subscriber-balance (get-balance (get subscriber sub-info))))
+        (asserts! (get active sub-info) ERR-SUBSCRIPTION-INACTIVE)
+        (asserts! (>= blocks-since-last (get interval-blocks sub-info)) ERR-PAYMENT-TOO-EARLY)
+        (asserts! (>= subscriber-balance (get amount sub-info)) ERR-INSUFFICIENT-FUNDS)
+        (try! (ft-transfer? stable-pay-token (get amount sub-info) (get subscriber sub-info) (get merchant sub-info)))
+        (map-set subscriptions subscription-id (merge sub-info { last-payment-block: stacks-block-height }))
+        (ok true)
+    )
 )
